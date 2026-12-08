@@ -52,27 +52,43 @@ async function fetchData(a,b,token){
  const safe=async(k,fn)=>{try{await fn();}catch(err){out.errors[k]=err instanceof Error&&err.message.startsWith("Polar ")?err.message:"Unexpected "+k+" response format";}};
  await Promise.all([
  safe("weight",async()=>{
- const w=await get("/calendar/list",iso(a),iso(b),["weight","physical-information"],token);
+ let w=await get("/calendar/list",iso(a),iso(b),["weight","physical-information"],token); const filteredCount=Array.isArray(w.data?.entries)?w.data.entries.length:null; if(!filteredCount)w=await get("/calendar/list",iso(a),iso(b),[],token);
  const entries=w.data?.entries??[];if(!Array.isArray(entries))throw Error("Unexpected calendar entries");
  const valid=(date,kg)=>typeof date==="string"&&validDate(date.slice(0,10))&&date.slice(0,10)>=iso(a)&&date.slice(0,10)<iso(b)&&typeof kg==="number"&&Number.isFinite(kg)&&kg>0;
  const actual=entries.flatMap(e=>valid(e.weight?.dateTime,e.weight?.value)?[{date:e.weight.dateTime,kg:e.weight.value,source:"weight"}]:[]);
  const profile=entries.flatMap(e=>valid(e.physicalInformation?.dateTime,e.physicalInformation?.weight)?[{date:e.physicalInformation.dateTime,kg:e.physicalInformation.weight,source:"physical-information"}]:[]);
  const explicitDays=new Set(actual.map(x=>x.date.slice(0,10)));
  const seen=new Set();out.weight=[...actual,...profile.filter(x=>!explicitDays.has(x.date.slice(0,10)))].sort((a,b)=>a.date.localeCompare(b.date)).filter(x=>{const key=x.date+"|"+x.kg;if(seen.has(key))return false;seen.add(key);return true;});
- out.weightDiagnostics={calendarEntries:entries.length,weightEntries:actual.length,physicalInformationEntries:profile.length};
+ out.weightDiagnostics={filteredCalendarEntries:filteredCount,calendarEntries:entries.length,weightEntries:actual.length,physicalInformationEntries:profile.length,responseKeys:Object.keys(w),dataKeys:Object.keys(w.data||{}),entryTypes:[...new Set(entries.flatMap(e=>Object.keys(e)))]};
  }),
  safe("exercise",async()=>{const t=await get("/training-sessions/list",iso(a),iso(b),[],token);out.exercise=(t.trainingSessions||[]).filter(v=>typeof v.startTime==="string").map(v=>({date:v.startTime,name:v.name||("Sport "+(v.sport?.id||"unknown")),minutes:minutes(v.durationMillis),calories:num(v.calories),hr:num(v.hrAvg),distance:num(v.distanceMeters)}));}),
  safe("sleep",async()=>{const n=await get("/sleeps",iso(a),iso(b),[],token);const dates=[...new Set((n.nightSleeps||[]).map(v=>v.sleepDate))].filter(d=>validDate(d)&&Date.parse(d)>=a&&Date.parse(d)<b);
  for(const d of dates){try{const x=await get("/sleeps",d,iso(Date.parse(d)+day),["sleep-evaluation","sleep-score"],token);for(const v of x.nightSleeps||[]){const ev=v.sleepEvaluation,p=ev?.phaseDurations;out.sleep.push({date:v.sleepDate,hours:hours(ev?.asleepDuration),score:num(v.sleepScore?.sleepScore),light:hours(p?.light),rem:hours(p?.rem),deep:hours(p?.deep)});}}catch(err){out.errors.sleep=err instanceof Error&&err.message.startsWith("Polar ")?err.message:"Unexpected sleep response format";}}
  })
- ]);return out;
+ ]);
+ // Use historical training profile snapshots only when no calendar weight records are present.
+ if(!out.weight.length&&out.exercise.length){
+  const days=[...new Set(out.exercise.map(v=>v.date.slice(0,10)))];
+  let snapshots=0;const failures=[];
+  for(const d of days){
+   try{
+    const x=await get("/training-sessions/list",d,iso(Date.parse(d)+day),["physical-info"],token);
+    for(const t of x.trainingSessions||[]){
+     const p=t.physicalInformation,kg=p?.weightKg;
+     if(typeof kg==="number"&&Number.isFinite(kg)&&kg>0&&typeof t.startTime==="string"&&t.startTime.slice(0,10)===d){out.weight.push({date:t.startTime,kg,source:"training-profile"});snapshots++;}
+    }
+   }catch(err){failures.push(err instanceof Error&&err.message.startsWith("Polar ")?err.message:"Unexpected training profile response");}
+  }
+  out.weightDiagnostics={...out.weightDiagnostics,trainingProfileSnapshots:snapshots,trainingProfileErrors:[...new Set(failures)]};
+ }
+ return out;
 }
 export default {async fetch(req,e){let stage="configuration";try{
  const u=new URL(req.url),redirect=new URL(e.POLAR_REDIRECT_URI);
  if(u.origin!==redirect.origin)return json({error:"Use the configured dashboard hostname."},403);
  stage="identity";if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
  if(req.method!=="GET")return json({error:"Method not allowed"},405);
- if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-09-r7"});}
+ if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-09-r8"});}
  if(u.pathname==="/api/connect"){
  stage="oauth-config";if(typeof e.POLAR_CLIENT_ID!=="string"||!e.POLAR_CLIENT_ID.trim()||typeof e.POLAR_CLIENT_SECRET!=="string"||!e.POLAR_CLIENT_SECRET.trim())return json({error:"Polar client credentials missing from Worker runtime."},500);
  stage="oauth-state";const state=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
