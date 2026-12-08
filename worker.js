@@ -36,29 +36,34 @@ async function save(e,t){const iv=crypto.getRandomValues(new Uint8Array(12));con
 async function load(e){const v=await e.POLAR_TOKENS.get("token","json");if(!v)return null;return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:decode(v.iv)},await key(e),decode(v.cipher))));}
 let refresh;
 async function access(e){const t=await load(e);if(!t)throw Error("Connect Polar first.");if(t.expiresAt>Date.now()+120000)return t.access_token;if(!t.refresh_token)throw Error("Connect Polar again.");if(!refresh)refresh=(async()=>{const n=await tokenRequest(e,{grant_type:"refresh_token",refresh_token:t.refresh_token});n.refresh_token ||= t.refresh_token;await save(e,n);return n.access_token;})().finally(()=>refresh=null);return refresh;}
-async function get(path,from,to,features,token){const q=new URLSearchParams({from,to});for(const f of features)q.append("features",f);const r=await fetch(BASE+path+"?"+q,{headers:{Authorization:"Bearer "+token,Accept:"application/json"},redirect:"error"});if(!r.ok)throw Error("Polar "+path+" returned HTTP "+r.status+(r.status===401?". Connect Polar again.":""));return r.json();}
+async function get(path,from,to,features,token){
+ const q=new URLSearchParams();q.set("from",from);q.set("to",to);for(const f of features)q.append("features",f);
+ let r;try{r=await fetch(BASE+path+"?"+q.toString(),{headers:{Authorization:"Bearer "+token,Accept:"application/json"},redirect:"manual"});}catch(err){throw Error("Polar "+path+" network failure ("+(err instanceof TypeError?"TypeError":"request error")+")");}
+ if(r.status===204)return {};
+ if(!r.ok)throw Error("Polar "+path+" HTTP "+r.status);
+ try{return await r.json();}catch{throw Error("Polar "+path+" returned invalid JSON");}
+}
 const num=x=>typeof x==="number"&&Number.isFinite(x)?x:null;
 const hours=x=>typeof x==="string"&&/^\d+(\.\d+)?s$/.test(x)?parseFloat(x)/3600:null;
 const minutes=x=>num(x)===null?null:x/60000;
 function validDate(x){return typeof x==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(x)&&Number.isFinite(Date.parse(x))&&iso(Date.parse(x))===x;}
 async function fetchData(a,b,token){
- const [w,t,n]=await Promise.all([get("/calendar/list",iso(a),iso(b),["weight"],token),get("/training-sessions/list",iso(a),iso(b),[],token),get("/sleeps",iso(a),iso(b),[],token)]);
- const weight=(w.data?.entries||[]).filter(y=>typeof y.weight?.dateTime==="string"&&num(y.weight.value)!==null).map(({weight:v})=>({date:v.dateTime,kg:v.value}));
- const exercise=(t.trainingSessions||[]).filter(v=>typeof v.startTime==="string").map(v=>({date:v.startTime,name:v.name||("Sport "+(v.sport?.id||"unknown")),minutes:minutes(v.durationMillis),calories:num(v.calories),hr:num(v.hrAvg),distance:num(v.distanceMeters)}));
- const dates=[...new Set((n.nightSleeps||[]).map(v=>v.sleepDate))].filter(d=>validDate(d)&&Date.parse(d)>=a&&Date.parse(d)<b);
- const sleep=[];
- for(let i=0;i<dates.length;i+=3){
- const batch=await Promise.all(dates.slice(i,i+3).map(d=>get("/sleeps",d,iso(Date.parse(d)+day),["sleep-evaluation","sleep-score"],token)));
- for(const x of batch)for(const v of x.nightSleeps||[]){const ev=v.sleepEvaluation,p=ev?.phaseDurations;sleep.push({date:v.sleepDate,hours:hours(ev?.asleepDuration),score:num(v.sleepScore?.sleepScore),light:hours(p?.light),rem:hours(p?.rem),deep:hours(p?.deep)});}
- }
- return {weight,exercise,sleep};
+ const out={weight:[],exercise:[],sleep:[],errors:{}};
+ const safe=async(k,fn)=>{try{await fn();}catch(err){out.errors[k]=err instanceof Error&&err.message.startsWith("Polar ")?err.message:"Unexpected "+k+" response format";}};
+ await Promise.all([
+ safe("weight",async()=>{const w=await get("/calendar/list",iso(a),iso(b),["weight"],token);out.weight=(w.data?.entries||[]).filter(y=>typeof y.weight?.dateTime==="string"&&num(y.weight.value)!==null).map(({weight:v})=>({date:v.dateTime,kg:v.value}));}),
+ safe("exercise",async()=>{const t=await get("/training-sessions/list",iso(a),iso(b),[],token);out.exercise=(t.trainingSessions||[]).filter(v=>typeof v.startTime==="string").map(v=>({date:v.startTime,name:v.name||("Sport "+(v.sport?.id||"unknown")),minutes:minutes(v.durationMillis),calories:num(v.calories),hr:num(v.hrAvg),distance:num(v.distanceMeters)}));}),
+ safe("sleep",async()=>{const n=await get("/sleeps",iso(a),iso(b),[],token);const dates=[...new Set((n.nightSleeps||[]).map(v=>v.sleepDate))].filter(d=>validDate(d)&&Date.parse(d)>=a&&Date.parse(d)<b);
+ for(const d of dates){try{const x=await get("/sleeps",d,iso(Date.parse(d)+day),["sleep-evaluation","sleep-score"],token);for(const v of x.nightSleeps||[]){const ev=v.sleepEvaluation,p=ev?.phaseDurations;out.sleep.push({date:v.sleepDate,hours:hours(ev?.asleepDuration),score:num(v.sleepScore?.sleepScore),light:hours(p?.light),rem:hours(p?.rem),deep:hours(p?.deep)});}}catch(err){out.errors.sleep=err instanceof Error&&err.message.startsWith("Polar ")?err.message:"Unexpected sleep response format";}}
+ })
+ ]);return out;
 }
 export default {async fetch(req,e){let stage="configuration";try{
  const u=new URL(req.url),redirect=new URL(e.POLAR_REDIRECT_URI);
  if(u.origin!==redirect.origin)return json({error:"Use the configured dashboard hostname."},403);
  stage="identity";if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
  if(req.method!=="GET")return json({error:"Method not allowed"},405);
- if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-08-r4"});}
+ if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-09-r5"});}
  if(u.pathname==="/api/connect"){
  stage="oauth-config";if(typeof e.POLAR_CLIENT_ID!=="string"||!e.POLAR_CLIENT_ID.trim()||typeof e.POLAR_CLIENT_SECRET!=="string"||!e.POLAR_CLIENT_SECRET.trim())return json({error:"Polar client credentials missing from Worker runtime."},500);
  stage="oauth-state";const state=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
