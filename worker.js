@@ -37,10 +37,10 @@ async function load(e){const v=await e.POLAR_TOKENS.get("token","json");if(!v)re
 let refresh;
 async function access(e){const t=await load(e);if(!t)throw Error("Connect Polar first.");if(t.expiresAt>Date.now()+120000)return t.access_token;if(!t.refresh_token)throw Error("Connect Polar again.");if(!refresh)refresh=(async()=>{const n=await tokenRequest(e,{grant_type:"refresh_token",refresh_token:t.refresh_token});n.refresh_token ||= t.refresh_token;await save(e,n);return n.access_token;})().finally(()=>refresh=null);return refresh;}
 async function get(path,from,to,features,token){
- const q=new URLSearchParams();q.set("from",from);q.set("to",to);for(const f of features)q.append("features",f);
+ const q=new URLSearchParams();const dateTime=path==="/calendar/list"||path==="/training-sessions/list";q.set("from",dateTime?from+"T00:00:00":from);q.set("to",dateTime?to+"T00:00:00":to);for(const f of features)q.append("features",f);
  let r;try{r=await fetch(BASE+path+"?"+q.toString(),{headers:{Authorization:"Bearer "+token,Accept:"application/json"},redirect:"manual"});}catch(err){throw Error("Polar "+path+" network failure ("+(err instanceof TypeError?"TypeError":"request error")+")");}
  if(r.status===204)return {};
- if(!r.ok)throw Error("Polar "+path+" HTTP "+r.status);
+ if(!r.ok){let detail="";try{const x=await r.json();const code=x.code??x.errorCode??x.status;const msg=x.message??x.error?.message??x.error_description; if(typeof code==="number")detail+=" code "+code; if(typeof msg==="string"&&/date|format|timestamp|feature|parameter|range|invalid argument/i.test(msg)&&!/[\r\n]/.test(msg)&&msg.length<=180&&!/token|secret|bearer|authorization|@/i.test(msg))detail+=": "+msg;}catch{}throw Error("Polar "+path+" HTTP "+r.status+detail);}
  try{return await r.json();}catch{throw Error("Polar "+path+" returned invalid JSON");}
 }
 const num=x=>typeof x==="number"&&Number.isFinite(x)?x:null;
@@ -63,7 +63,7 @@ export default {async fetch(req,e){let stage="configuration";try{
  if(u.origin!==redirect.origin)return json({error:"Use the configured dashboard hostname."},403);
  stage="identity";if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
  if(req.method!=="GET")return json({error:"Method not allowed"},405);
- if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-09-r5"});}
+ if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-09-r6"});}
  if(u.pathname==="/api/connect"){
  stage="oauth-config";if(typeof e.POLAR_CLIENT_ID!=="string"||!e.POLAR_CLIENT_ID.trim()||typeof e.POLAR_CLIENT_SECRET!=="string"||!e.POLAR_CLIENT_SECRET.trim())return json({error:"Polar client credentials missing from Worker runtime."},500);
  stage="oauth-state";const state=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
