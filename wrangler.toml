@@ -1,0 +1,15 @@
+name = "polar-api"
+main = "worker.js"
+compatibility_date = "2026-12-08"
+
+keep_vars = true
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "polar.tmt11.com/api/*"
+zone_name = "tmt11.com"
+
+[[kv_namespaces]]
+binding = "POLAR_TOKENS"
+id = "1c971087407048dda2f83efff6196aca"
