@@ -50,19 +50,23 @@ async function fetchData(a,b,token){
  }
  return {weight,exercise,sleep};
 }
-export default {async fetch(req,e){try{
+export default {async fetch(req,e){let stage="configuration";try{
  const u=new URL(req.url),redirect=new URL(e.POLAR_REDIRECT_URI);
  if(u.origin!==redirect.origin)return json({error:"Use the configured dashboard hostname."},403);
- if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
+ stage="identity";if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
  if(req.method!=="GET")return json({error:"Method not allowed"},405);
- if(u.pathname==="/api/status")return json({connected:!!await load(e)});
+ if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e)});}
  if(u.pathname==="/api/connect"){
- const state=crypto.randomUUID()+crypto.randomUUID();const auth=new URL("https://auth.polar.com/oauth/authorize");auth.search=new URLSearchParams({client_id:e.POLAR_CLIENT_ID,response_type:"code",scope:"calendar:read sleep:read training_sessions:read",redirect_uri:e.POLAR_REDIRECT_URI,state});
- return new Response(null,{status:302,headers:{...headers,Location:auth.href,"Set-Cookie":"__Host-polar_state="+state+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600"}});
+ stage="oauth-config";if(typeof e.POLAR_CLIENT_ID!=="string"||!e.POLAR_CLIENT_ID.trim()||typeof e.POLAR_CLIENT_SECRET!=="string"||!e.POLAR_CLIENT_SECRET.trim())return json({error:"Polar client credentials missing from Worker runtime."},500);
+ stage="oauth-state";const state=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
+ stage="oauth-url";const params=new URLSearchParams();params.set("client_id",e.POLAR_CLIENT_ID.trim());params.set("response_type","code");params.set("scope","calendar:read sleep:read training_sessions:read");params.set("redirect_uri",e.POLAR_REDIRECT_URI.trim());params.set("state",state);const auth="https://auth.polar.com/oauth/authorize?"+params.toString();
+ stage="oauth-redirect";
+ return new Response(null,{status:302,headers:{...headers,Location:auth,"Set-Cookie":"__Host-polar_state="+state+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600"}});
  }
  if(u.pathname==="/api/callback"){
+ stage="oauth-callback-state";if(u.searchParams.has("error"))return json({error:"Polar declined authorization. Verify API client type and permissions."},400);
  const state=req.headers.get("Cookie")?.match(/(?:^|;\s*)__Host-polar_state=([^;]+)/)?.[1];if(!state||state!==u.searchParams.get("state")||!u.searchParams.get("code"))return json({error:"Invalid or expired authorisation. Connect again."},400);
- await save(e,await tokenRequest(e,{grant_type:"authorization_code",code:u.searchParams.get("code"),redirect_uri:e.POLAR_REDIRECT_URI}));
+ stage="oauth-token-exchange";const token=await tokenRequest(e,{grant_type:"authorization_code",code:u.searchParams.get("code"),redirect_uri:e.POLAR_REDIRECT_URI.trim()});stage="oauth-token-storage";await save(e,token);stage="oauth-return";
  return new Response(null,{status:302,headers:{...headers,Location:"/","Set-Cookie":"__Host-polar_state=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"}});
  }
  if(u.pathname!=="/api/data")return json({error:"Not found"},404);
@@ -70,5 +74,5 @@ export default {async fetch(req,e){try{
  if(!validDate(from)||!validDate(to))return json({error:"Invalid dates"},400);
  const a=Date.parse(from),b=Date.parse(to)+day;
  if(b<=a||b-a>14*day)return json({error:"Select a valid range of at most 14 days per request."},400);
- return json(await fetchData(a,b,await access(e)));
- }catch(err){return json({error:err instanceof Error&&/^(Polar |Connect Polar|Missing Polar)/.test(err.message)?err.message:"Backend error. Verify Worker configuration and token storage."},502);}}};
+ stage="data-token";const token=await access(e);stage="data-fetch";return json(await fetchData(a,b,token));
+ }catch(err){return json({error:err instanceof Error&&/^(Polar |Connect Polar|Missing Polar)/.test(err.message)?err.message:"Backend error. Verify Worker configuration and token storage.",stage},502);}}};
