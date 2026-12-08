@@ -55,7 +55,7 @@ export default {async fetch(req,e){let stage="configuration";try{
  if(u.origin!==redirect.origin)return json({error:"Use the configured dashboard hostname."},403);
  stage="identity";if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
  if(req.method!=="GET")return json({error:"Method not allowed"},405);
- if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e)});}
+ if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-08-r3"});}
  if(u.pathname==="/api/connect"){
  stage="oauth-config";if(typeof e.POLAR_CLIENT_ID!=="string"||!e.POLAR_CLIENT_ID.trim()||typeof e.POLAR_CLIENT_SECRET!=="string"||!e.POLAR_CLIENT_SECRET.trim())return json({error:"Polar client credentials missing from Worker runtime."},500);
  stage="oauth-state";const state=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
