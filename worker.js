@@ -1,0 +1,74 @@
+// Polar AccessLink v4 personal backend. Deploy as a Cloudflare module Worker.
+const BASE="https://www.polaraccesslink.com/v4/data";
+const headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"};
+const json=(data,status=200)=>Response.json(data,{status,headers});
+const decode=s=>Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/").padEnd(Math.ceil(s.length/4)*4,"=")),c=>c.charCodeAt(0));
+const parse=s=>JSON.parse(new TextDecoder().decode(decode(s)));
+const enc=new TextEncoder(),day=86400000,iso=t=>new Date(t).toISOString().slice(0,10);
+let keysCache;
+async function identity(req,e){
+ const jwt=req.headers.get("Cf-Access-Jwt-Assertion");
+ if(!jwt||!e.POLICY_AUD||!e.ALLOWED_EMAIL||!e.TEAM_DOMAIN)return false;
+ try{
+ const [h,p,s,...rest]=jwt.split("."); if(!s||rest.length)return false;
+ const head=parse(h),claims=parse(p),issuer=e.TEAM_DOMAIN.replace(/\/$/,""),now=Date.now()/1000;
+ if(head.alg!=="RS256"||claims.iss!==issuer||!Array.isArray(claims.aud)||!claims.aud.includes(e.POLICY_AUD)||!Number.isFinite(claims.exp)||claims.exp<=now||(claims.nbf&&claims.nbf>now)||typeof claims.email!=="string"||claims.email.toLowerCase()!==e.ALLOWED_EMAIL.trim().toLowerCase())return false;
+ if(!keysCache||keysCache.issuer!==issuer||keysCache.until<Date.now()||!keysCache.keys.some(k=>k.kid===head.kid)){
+ const r=await fetch(issuer+"/cdn-cgi/access/certs");if(!r.ok)return false;
+ keysCache={issuer,until:Date.now()+300000,keys:(await r.json()).keys};}
+ const jwk=keysCache.keys.find(k=>k.kid===head.kid);if(!jwk)return false;
+ const key=await crypto.subtle.importKey("jwk",jwk,{name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["verify"]);
+ return await crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,decode(s),enc.encode(h+"."+p));
+ }catch{return false}
+}
+async function tokenRequest(e,params){
+ const r=await fetch("https://auth.polar.com/oauth/token",{method:"POST",headers:{Authorization:"Basic "+btoa(e.POLAR_CLIENT_ID+":"+e.POLAR_CLIENT_SECRET),"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams(params),redirect:"error"});
+ if(!r.ok)throw Error("Polar token exchange failed ("+r.status+"). Connect Polar again.");
+ const t=await r.json();if(!t.access_token)throw Error("Missing Polar token");
+ return {...t,expiresAt:Date.now()+Number(t.expires_in||43200)*1000};
+}
+async function key(e){return crypto.subtle.importKey("raw",await crypto.subtle.digest("SHA-256",enc.encode(e.POLAR_CLIENT_SECRET+"|polar-token-storage-v1")),"AES-GCM",false,["encrypt","decrypt"]);}
+const b64=a=>btoa(String.fromCharCode(...new Uint8Array(a)));
+async function save(e,t){const iv=crypto.getRandomValues(new Uint8Array(12));const c=await crypto.subtle.encrypt({name:"AES-GCM",iv},await key(e),enc.encode(JSON.stringify(t)));await e.POLAR_TOKENS.put("token",JSON.stringify({iv:b64(iv),cipher:b64(c)}));}
+async function load(e){const v=await e.POLAR_TOKENS.get("token","json");if(!v)return null;return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:decode(v.iv)},await key(e),decode(v.cipher))));}
+let refresh;
+async function access(e){const t=await load(e);if(!t)throw Error("Connect Polar first.");if(t.expiresAt>Date.now()+120000)return t.access_token;if(!t.refresh_token)throw Error("Connect Polar again.");if(!refresh)refresh=(async()=>{const n=await tokenRequest(e,{grant_type:"refresh_token",refresh_token:t.refresh_token});n.refresh_token ||= t.refresh_token;await save(e,n);return n.access_token;})().finally(()=>refresh=null);return refresh;}
+async function get(path,from,to,features,token){const q=new URLSearchParams({from,to});for(const f of features)q.append("features",f);const r=await fetch(BASE+path+"?"+q,{headers:{Authorization:"Bearer "+token,Accept:"application/json"},redirect:"error"});if(!r.ok)throw Error("Polar "+path+" returned HTTP "+r.status+(r.status===401?". Connect Polar again.":""));return r.json();}
+const num=x=>typeof x==="number"&&Number.isFinite(x)?x:null;
+const hours=x=>typeof x==="string"&&/^\d+(\.\d+)?s$/.test(x)?parseFloat(x)/3600:null;
+const minutes=x=>num(x)===null?null:x/60000;
+function validDate(x){return typeof x==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(x)&&Number.isFinite(Date.parse(x))&&iso(Date.parse(x))===x;}
+async function fetchData(a,b,token){
+ const [w,t,n]=await Promise.all([get("/calendar/list",iso(a),iso(b),["weight"],token),get("/training-sessions/list",iso(a),iso(b),[],token),get("/sleeps",iso(a),iso(b),[],token)]);
+ const weight=(w.data?.entries||[]).filter(y=>typeof y.weight?.dateTime==="string"&&num(y.weight.value)!==null).map(({weight:v})=>({date:v.dateTime,kg:v.value}));
+ const exercise=(t.trainingSessions||[]).filter(v=>typeof v.startTime==="string").map(v=>({date:v.startTime,name:v.name||("Sport "+(v.sport?.id||"unknown")),minutes:minutes(v.durationMillis),calories:num(v.calories),hr:num(v.hrAvg),distance:num(v.distanceMeters)}));
+ const dates=[...new Set((n.nightSleeps||[]).map(v=>v.sleepDate))].filter(d=>validDate(d)&&Date.parse(d)>=a&&Date.parse(d)<b);
+ const sleep=[];
+ for(let i=0;i<dates.length;i+=3){
+ const batch=await Promise.all(dates.slice(i,i+3).map(d=>get("/sleeps",d,iso(Date.parse(d)+day),["sleep-evaluation","sleep-score"],token)));
+ for(const x of batch)for(const v of x.nightSleeps||[]){const ev=v.sleepEvaluation,p=ev?.phaseDurations;sleep.push({date:v.sleepDate,hours:hours(ev?.asleepDuration),score:num(v.sleepScore?.sleepScore),light:hours(p?.light),rem:hours(p?.rem),deep:hours(p?.deep)});}
+ }
+ return {weight,exercise,sleep};
+}
+export default {async fetch(req,e){try{
+ const u=new URL(req.url),redirect=new URL(e.POLAR_REDIRECT_URI);
+ if(u.origin!==redirect.origin)return json({error:"Use the configured dashboard hostname."},403);
+ if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
+ if(req.method!=="GET")return json({error:"Method not allowed"},405);
+ if(u.pathname==="/api/status")return json({connected:!!await load(e)});
+ if(u.pathname==="/api/connect"){
+ const state=crypto.randomUUID()+crypto.randomUUID();const auth=new URL("https://auth.polar.com/oauth/authorize");auth.search=new URLSearchParams({client_id:e.POLAR_CLIENT_ID,response_type:"code",scope:"calendar:read sleep:read training_sessions:read",redirect_uri:e.POLAR_REDIRECT_URI,state});
+ return new Response(null,{status:302,headers:{...headers,Location:auth.href,"Set-Cookie":"__Host-polar_state="+state+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600"}});
+ }
+ if(u.pathname==="/api/callback"){
+ const state=req.headers.get("Cookie")?.match(/(?:^|;\s*)__Host-polar_state=([^;]+)/)?.[1];if(!state||state!==u.searchParams.get("state")||!u.searchParams.get("code"))return json({error:"Invalid or expired authorisation. Connect again."},400);
+ await save(e,await tokenRequest(e,{grant_type:"authorization_code",code:u.searchParams.get("code"),redirect_uri:e.POLAR_REDIRECT_URI}));
+ return new Response(null,{status:302,headers:{...headers,Location:"/","Set-Cookie":"__Host-polar_state=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"}});
+ }
+ if(u.pathname!=="/api/data")return json({error:"Not found"},404);
+ const from=u.searchParams.get("from"),to=u.searchParams.get("to");
+ if(!validDate(from)||!validDate(to))return json({error:"Invalid dates"},400);
+ const a=Date.parse(from),b=Date.parse(to)+day;
+ if(b<=a||b-a>14*day)return json({error:"Select a valid range of at most 14 days per request."},400);
+ return json(await fetchData(a,b,await access(e)));
+ }catch(err){return json({error:err instanceof Error&&/^(Polar |Connect Polar|Missing Polar)/.test(err.message)?err.message:"Backend error. Verify Worker configuration and token storage."},502);}}};
