@@ -6,13 +6,13 @@ const decode=s=>Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/").padEn
 const parse=s=>JSON.parse(new TextDecoder().decode(decode(s)));
 const enc=new TextEncoder(),day=86400000,iso=t=>new Date(t).toISOString().slice(0,10);
 let keysCache;
-async function identity(req,e){
+async function identity(req,e,audience=e.POLICY_AUD){
  const jwt=req.headers.get("Cf-Access-Jwt-Assertion");
- if(!jwt||!e.POLICY_AUD||!e.ALLOWED_EMAIL||!e.TEAM_DOMAIN)return false;
+ if(!jwt||!audience||!e.ALLOWED_EMAIL||!e.TEAM_DOMAIN)return false;
  try{
  const [h,p,s,...rest]=jwt.split("."); if(!s||rest.length)return false;
  const head=parse(h),claims=parse(p),issuer=e.TEAM_DOMAIN.replace(/\/$/,""),now=Date.now()/1000;
- if(head.alg!=="RS256"||claims.iss!==issuer||!Array.isArray(claims.aud)||!claims.aud.includes(e.POLICY_AUD)||!Number.isFinite(claims.exp)||claims.exp<=now||(claims.nbf&&claims.nbf>now)||typeof claims.email!=="string"||claims.email.toLowerCase()!==e.ALLOWED_EMAIL.trim().toLowerCase())return false;
+ if(head.alg!=="RS256"||claims.iss!==issuer||!Array.isArray(claims.aud)||!claims.aud.includes(audience)||!Number.isFinite(claims.exp)||claims.exp<=now||(claims.nbf&&claims.nbf>now)||typeof claims.email!=="string"||claims.email.toLowerCase()!==e.ALLOWED_EMAIL.trim().toLowerCase())return false;
  if(!keysCache||keysCache.issuer!==issuer||keysCache.until<Date.now()||!keysCache.keys.some(k=>k.kid===head.kid)){
  const r=await fetch(issuer+"/cdn-cgi/access/certs");if(!r.ok)return false;
  keysCache={issuer,until:Date.now()+300000,keys:(await r.json()).keys};}
@@ -83,12 +83,49 @@ async function fetchData(a,b,token){
  }
  return out;
 }
+
+const mcpSchema={type:"object",properties:{from:{type:"string",description:"Inclusive start date YYYY-MM-DD"},to:{type:"string",description:"Inclusive end date YYYY-MM-DD; maximum 14 days per call"}},required:["from","to"],additionalProperties:false};
+const mcpTools=[
+ {name:"get_health_data",description:"Retrieve personal Polar weight records (including profile snapshots), sleep and exercise for up to 14 days. Use consecutive nonoverlapping ranges for longer analyses.",inputSchema:mcpSchema},
+ {name:"get_health_summary",description:"Calculate descriptive health statistics for up to 14 days, with missing-data counts and weight provenance. Not a medical diagnosis.",inputSchema:mcpSchema}
+].map(t=>({...t,annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}}));
+function summarizeHealth(d){
+ const finite=a=>a.filter(Number.isFinite),mean=a=>{const x=finite(a);return x.length?x.reduce((s,v)=>s+v,0)/x.length:null},sum=a=>{const x=finite(a);return x.length?x.reduce((s,v)=>s+v,0):null};
+ const w=d.weight.filter(x=>Number.isFinite(x.kg)).sort((a,b)=>a.date.localeCompare(b.date));
+ return {weight:{records:w.length,firstKg:w[0]?.kg??null,lastKg:w.at(-1)?.kg??null,changeKg:w.length>1?w.at(-1).kg-w[0].kg:null,sources:[...new Set(w.map(x=>x.source))],caution:"Profile snapshots are not independent weigh-ins."},sleep:{nights:d.sleep.length,meanHours:mean(d.sleep.map(x=>x.hours)),meanScore:mean(d.sleep.map(x=>x.score)),meanDeepHours:mean(d.sleep.map(x=>x.deep)),meanRemHours:mean(d.sleep.map(x=>x.rem)),durationCount:finite(d.sleep.map(x=>x.hours)).length},exercise:{sessions:d.exercise.length,totalMinutes:sum(d.exercise.map(x=>x.minutes)),totalCalories:sum(d.exercise.map(x=>x.calories)),meanSessionHeartRate:mean(d.exercise.map(x=>x.hr))},errors:d.errors,weightDiagnostics:d.weightDiagnostics,caution:"Missing records are not zero measurements; associations do not establish causation."};
+}
+async function handleMcp(req,e){
+ const base=new URL(e.POLAR_REDIRECT_URI).origin;
+ const origin=req.headers.get("Origin");if(origin&&origin!==base)return json({error:"Origin not allowed"},403);
+ // A dedicated Access application must issue the MCP audience. Never fall back to the browser API audience.
+ if(!e.MCP_POLICY_AUD)return json({error:"MCP Access audience not configured"},503);
+ if(!await identity(req,e,e.MCP_POLICY_AUD))return json({error:"Unauthorized"},401);
+ if(req.method!=="POST")return new Response(null,{status:405,headers:{...headers,Allow:"POST"}});
+ if(!req.headers.get("Content-Type")?.toLowerCase().startsWith("application/json"))return json({error:"Expected application/json"},415);
+ let q;try{const body=await req.text();if(body.length>16000)return json({error:"Request too large"},413);q=JSON.parse(body);}catch{return json({jsonrpc:"2.0",id:null,error:{code:-32700,message:"Parse error"}},400);}
+ const reply=(result)=>json({jsonrpc:"2.0",id:q.id??null,result}),fail=(code,message)=>json({jsonrpc:"2.0",id:q?.id??null,error:{code,message}});
+ if(!q||q.jsonrpc!=="2.0"||typeof q.method!=="string"||Array.isArray(q))return json({jsonrpc:"2.0",id:null,error:{code:-32600,message:"Invalid request"}},400);
+ if(!Object.hasOwn(q,"id"))return new Response(null,{status:202,headers});
+ if(q.method==="initialize"){const supported=["2025-03-26","2025-06-18","2025-11-25","2026-07-28"];return reply({protocolVersion:supported.includes(q.params?.protocolVersion)?q.params.protocolVersion:"2025-11-25",capabilities:{tools:{}},serverInfo:{name:"polar-health-analytics",version:"1.0.0"},instructions:"Read-only personal Polar data. Use 14-day chunks for long periods; preserve weight provenance and missing data. Do not infer causation from correlation."});}
+ if(q.method==="ping")return reply({});
+ if(q.method==="tools/list")return reply({tools:mcpTools});
+ if(q.method!=="tools/call")return fail(-32601,"Method not found");
+ const name=q.params?.name,args=q.params?.arguments;
+ if(!mcpTools.some(t=>t.name===name))return fail(-32602,"Unknown tool");
+ if(!args||!validDate(args.from)||!validDate(args.to))return fail(-32602,"Use YYYY-MM-DD from and to");
+ const a=Date.parse(args.from),b=Date.parse(args.to)+day;
+ if(b<=a||b-a>14*day)return fail(-32602,"Select 1–14 days per call");
+ try{const d=await fetchData(a,b,await access(e));const result={from:args.from,to:args.to,...(name==="get_health_summary"?summarizeHealth(d):d)};return reply({content:[{type:"text",text:JSON.stringify(result)}]});}
+ catch{return reply({isError:true,content:[{type:"text",text:"Polar retrieval failed. Verify the dashboard connection."}]});}
+}
+
 export default {async fetch(req,e){let stage="configuration";try{
  const u=new URL(req.url),redirect=new URL(e.POLAR_REDIRECT_URI);
  if(u.origin!==redirect.origin)return json({error:"Use the configured dashboard hostname."},403);
+ if(u.pathname==="/mcp")return await handleMcp(req,e);
  stage="identity";if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
  if(req.method!=="GET")return json({error:"Method not allowed"},405);
- if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-09-r9"});}
+ if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-09-r10"});}
  if(u.pathname==="/api/connect"){
  stage="oauth-config";if(typeof e.POLAR_CLIENT_ID!=="string"||!e.POLAR_CLIENT_ID.trim()||typeof e.POLAR_CLIENT_SECRET!=="string"||!e.POLAR_CLIENT_SECRET.trim())return json({error:"Polar client credentials missing from Worker runtime."},500);
  stage="oauth-state";const state=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
