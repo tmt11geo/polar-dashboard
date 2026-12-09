@@ -10,6 +10,10 @@ preview_urls = false
 pattern = "polar.tmt11.com/api/*"
 zone_name = "tmt11.com"
 
+[[routes]]
+pattern = "polar.tmt11.com/mcp"
+zone_name = "tmt11.com"
+
 [[kv_namespaces]]
 binding = "POLAR_TOKENS"
 id = "1c971087407048dda2f83efff6196aca"
