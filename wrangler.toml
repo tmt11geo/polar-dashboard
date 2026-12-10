@@ -17,6 +17,3 @@ zone_name = "tmt11.com"
 [[kv_namespaces]]
 binding = "POLAR_TOKENS"
 id = "1c971087407048dda2f83efff6196aca"
-
-[ai]
-binding = "AI"
