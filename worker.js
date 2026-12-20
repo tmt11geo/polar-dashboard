@@ -47,10 +47,64 @@ const num=x=>typeof x==="number"&&Number.isFinite(x)?x:null;
 const hours=x=>typeof x==="string"&&/^\d+(\.\d+)?s$/.test(x)?parseFloat(x)/3600:null;
 const minutes=x=>num(x)===null?null:x/60000;
 function validDate(x){return typeof x==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(x)&&Number.isFinite(Date.parse(x))&&iso(Date.parse(x))===x;}
-async function fetchData(a,b,token){
+// Polar returns per-device step buckets rather than a precomputed daily total.
+// Sum nonoverlapping recorded intervals; never count overlapping devices twice.
+function activityDay(date,record){
+ const devices=record?.activitiesPerDevice??[];
+ if(!Array.isArray(devices))throw Error("Unexpected activity devices");
+ const buckets=new Map(),deviceKeys=new Set();
+ let invalid=false,overlap=false;
+ for(const [index,device] of devices.entries()){
+  const key=device?.deviceReference?.deviceId??index;
+  for(const sample of device?.activitySamples??[]){
+   const s=sample?.stepSamples;
+   if(!s||!Array.isArray(s.steps)||!s.steps.length)continue;
+   deviceKeys.add(key);
+   const m=typeof s.startTime==="string"&&s.startTime.match(/^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/);
+   const interval=typeof s.interval==="string"&&/^\d+$/.test(s.interval)?Number(s.interval):s.interval;
+   if(!m||Number(m[1])>23||Number(m[2])>59||Number(m[3])>59||!Number.isSafeInteger(interval)||interval<=0){invalid=true;continue;}
+   const start=(Number(m[1])*3600+Number(m[2])*60+Number(m[3]))*1000+Number((m[4]||"").padEnd(3,"0"));
+   for(const [i,steps] of s.steps.entries()){
+    if(!Number.isSafeInteger(steps)||steps<0){invalid=true;continue;}
+    const t=start+i*interval,end=t+interval;
+    if(end>day){invalid=true;continue;}
+    const k=t+"|"+end,old=buckets.get(k);
+    if(old){if(old.key!==key||old.steps!==steps)overlap=true;}
+    else buckets.set(k,{t,end,steps,key});
+   }
+  }
+ }
+ const sorted=[...buckets.values()].sort((a,b)=>a.t-b.t);
+ for(let i=1;i<sorted.length;i++)if(sorted[i].t<sorted[i-1].end)overlap=true;
+ const status=invalid?"invalid-samples":overlap?"overlapping-samples":!sorted.length?"missing-samples":"recorded";
+ return {date,steps:status==="recorded"?sorted.reduce((n,x)=>n+x.steps,0):null,sampleCount:status==="recorded"?sorted.length:null,recordedMinutes:status==="recorded"?sorted.reduce((n,x)=>n+(x.end-x.t),0)/60000:null,deviceCount:deviceKeys.size,status,source:"polar-v4-step-samples"};
+}
+async function fetchActivity(a,b,token,out){
+ const listing=await get("/activity/list",iso(a),iso(b),[],token);
+ const entries=listing.activities?.activityDays??[];
+ if(!Array.isArray(entries))throw Error("Unexpected activity days");
+ const dates=[...new Set(entries.map(v=>v.date))].filter(d=>validDate(d)&&Date.parse(d)>=a&&Date.parse(d)<b).sort();
+ for(const d of dates){
+  try{
+   const detail=await get("/activity/list",d,iso(Date.parse(d)+day),["samples"],token);
+   const records=detail.activities?.activityDays??[];
+   if(!Array.isArray(records))throw Error("Unexpected activity days");
+   const dayRecords=records.filter(v=>v.date===d);
+   // Collect separate records from the same date, without exposing device IDs.
+   out.activity.push(activityDay(d,{activitiesPerDevice:dayRecords.flatMap(v=>v.activitiesPerDevice??[])}));
+  }catch(err){
+   out.activity.push({date:d,steps:null,sampleCount:null,recordedMinutes:null,deviceCount:null,status:"fetch-error",source:"polar-v4-step-samples"});
+   out.errors.activity=err instanceof Error&&err.message.startsWith("Polar ")?err.message:"Unexpected activity response format";
+  }
+ }
+}
+
+async function fetchData(a,b,token,includeActivity=false){
  const out={weight:[],exercise:[],sleep:[],errors:{}};
+ if(includeActivity)out.activity=[];
  const safe=async(k,fn)=>{try{await fn();}catch(err){out.errors[k]=err instanceof Error&&err.message.startsWith("Polar ")?err.message:"Unexpected "+k+" response format";}};
  await Promise.all([
+ ...(includeActivity?[safe("activity",()=>fetchActivity(a,b,token,out))]:[]),
  safe("weight",async()=>{
  let w=await get("/calendar/list",iso(a),iso(b),["weight","physical-information"],token); const filteredCount=Array.isArray(w.entries)?w.entries.length:Array.isArray(w.data?.entries)?w.data.entries.length:null; if(!filteredCount)w=await get("/calendar/list",iso(a),iso(b),[],token);
  const entries=w.entries??w.data?.entries??[];if(!Array.isArray(entries))throw Error("Unexpected calendar entries");
@@ -86,13 +140,14 @@ async function fetchData(a,b,token){
 
 const mcpSchema={type:"object",properties:{from:{type:"string",description:"Inclusive start date YYYY-MM-DD"},to:{type:"string",description:"Inclusive end date YYYY-MM-DD; maximum 14 days per call"}},required:["from","to"],additionalProperties:false};
 const mcpTools=[
- {name:"get_health_data",description:"Retrieve personal Polar weight records (including profile snapshots), sleep and exercise for up to 14 days. Use consecutive nonoverlapping ranges for longer analyses.",inputSchema:mcpSchema},
- {name:"get_health_summary",description:"Calculate descriptive health statistics for up to 14 days, with missing-data counts and weight provenance. Not a medical diagnosis.",inputSchema:mcpSchema}
+ {name:"get_health_data",description:"Retrieve personal Polar weight records (including profile snapshots), sleep, daily step samples aggregated by date, and exercise for up to 14 days. Use consecutive nonoverlapping ranges for longer analyses.",inputSchema:mcpSchema},
+ {name:"get_health_summary",description:"Calculate descriptive health statistics for up to 14 days, with daily step statistics, missing-data counts and weight provenance. Not a medical diagnosis.",inputSchema:mcpSchema}
 ].map(t=>({...t,annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:true}}));
-function summarizeHealth(d){
+function summarizeHealth(d,days){
  const finite=a=>a.filter(Number.isFinite),mean=a=>{const x=finite(a);return x.length?x.reduce((s,v)=>s+v,0)/x.length:null},sum=a=>{const x=finite(a);return x.length?x.reduce((s,v)=>s+v,0):null};
  const w=d.weight.filter(x=>Number.isFinite(x.kg)).sort((a,b)=>a.date.localeCompare(b.date));
- return {weight:{records:w.length,firstKg:w[0]?.kg??null,lastKg:w.at(-1)?.kg??null,changeKg:w.length>1?w.at(-1).kg-w[0].kg:null,sources:[...new Set(w.map(x=>x.source))],caution:"Profile snapshots are not independent weigh-ins."},sleep:{nights:d.sleep.length,meanHours:mean(d.sleep.map(x=>x.hours)),meanScore:mean(d.sleep.map(x=>x.score)),meanDeepHours:mean(d.sleep.map(x=>x.deep)),meanRemHours:mean(d.sleep.map(x=>x.rem)),durationCount:finite(d.sleep.map(x=>x.hours)).length},exercise:{sessions:d.exercise.length,totalMinutes:sum(d.exercise.map(x=>x.minutes)),totalCalories:sum(d.exercise.map(x=>x.calories)),meanSessionHeartRate:mean(d.exercise.map(x=>x.hr))},errors:d.errors,weightDiagnostics:d.weightDiagnostics,caution:"Missing records are not zero measurements; associations do not establish causation."};
+ const a=d.activity||[],steps=finite(a.map(x=>x.steps));
+ return {activity:{daysWithSteps:steps.length,missingDays:days-steps.length,meanDailySteps:mean(steps),totalSteps:sum(steps),meanRecordedMinutes:mean(a.filter(x=>Number.isFinite(x.steps)).map(x=>x.recordedMinutes)),caution:"Steps include training and other activity. Partial coverage is not a full-day measurement. Overlapping or missing samples are not counted."},weight:{records:w.length,firstKg:w[0]?.kg??null,lastKg:w.at(-1)?.kg??null,changeKg:w.length>1?w.at(-1).kg-w[0].kg:null,sources:[...new Set(w.map(x=>x.source))],caution:"Profile snapshots are not independent weigh-ins."},sleep:{nights:d.sleep.length,meanHours:mean(d.sleep.map(x=>x.hours)),meanScore:mean(d.sleep.map(x=>x.score)),meanDeepHours:mean(d.sleep.map(x=>x.deep)),meanRemHours:mean(d.sleep.map(x=>x.rem)),durationCount:finite(d.sleep.map(x=>x.hours)).length},exercise:{sessions:d.exercise.length,totalMinutes:sum(d.exercise.map(x=>x.minutes)),totalCalories:sum(d.exercise.map(x=>x.calories)),meanSessionHeartRate:mean(d.exercise.map(x=>x.hr))},errors:d.errors,weightDiagnostics:d.weightDiagnostics,caution:"Missing records are not zero measurements; associations do not establish causation."};
 }
 async function handleMcp(req,e){
  const base=new URL(e.POLAR_REDIRECT_URI).origin;
@@ -106,7 +161,7 @@ async function handleMcp(req,e){
  const reply=(result)=>json({jsonrpc:"2.0",id:q.id??null,result}),fail=(code,message)=>json({jsonrpc:"2.0",id:q?.id??null,error:{code,message}});
  if(!q||q.jsonrpc!=="2.0"||typeof q.method!=="string"||Array.isArray(q))return json({jsonrpc:"2.0",id:null,error:{code:-32600,message:"Invalid request"}},400);
  if(!Object.hasOwn(q,"id"))return new Response(null,{status:202,headers});
- if(q.method==="initialize"){const supported=["2025-03-26","2025-06-18","2025-11-25","2026-07-28"];return reply({protocolVersion:supported.includes(q.params?.protocolVersion)?q.params.protocolVersion:"2025-11-25",capabilities:{tools:{}},serverInfo:{name:"polar-health-analytics",version:"1.0.0"},instructions:"Read-only personal Polar data. Use 14-day chunks for long periods; preserve weight provenance and missing data. Do not infer causation from correlation."});}
+ if(q.method==="initialize"){const supported=["2025-03-26","2025-06-18","2025-11-25","2026-07-28"];return reply({protocolVersion:supported.includes(q.params?.protocolVersion)?q.params.protocolVersion:"2025-11-25",capabilities:{tools:{}},serverInfo:{name:"polar-health-analytics",version:"1.1.0"},instructions:"Read-only personal Polar data. Use 14-day chunks for long periods; preserve weight provenance and missing data. Do not infer causation from correlation."});}
  if(q.method==="ping")return reply({});
  if(q.method==="tools/list")return reply({tools:mcpTools});
  if(q.method!=="tools/call")return fail(-32601,"Method not found");
@@ -115,7 +170,7 @@ async function handleMcp(req,e){
  if(!args||!validDate(args.from)||!validDate(args.to))return fail(-32602,"Use YYYY-MM-DD from and to");
  const a=Date.parse(args.from),b=Date.parse(args.to)+day;
  if(b<=a||b-a>14*day)return fail(-32602,"Select 1–14 days per call");
- try{const d=await fetchData(a,b,await access(e));const result={from:args.from,to:args.to,...(name==="get_health_summary"?summarizeHealth(d):d)};return reply({content:[{type:"text",text:JSON.stringify(result)}]});}
+ try{const d=await fetchData(a,b,await access(e),true);const result={from:args.from,to:args.to,...(name==="get_health_summary"?summarizeHealth(d,(b-a)/day):d)};return reply({content:[{type:"text",text:JSON.stringify(result)}]});}
  catch{return reply({isError:true,content:[{type:"text",text:"Polar retrieval failed. Verify the dashboard connection."}]});}
 }
 
@@ -149,11 +204,11 @@ export default {async fetch(req,e){let stage="configuration";try{
  stage="identity";if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
  if(u.pathname==="/api/ask"){stage="ai";return await handleAsk(req,e,redirect.origin);}
  if(req.method!=="GET")return json({error:"Method not allowed"},405);
- if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-10-ai1"});}
+ if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-20-activity1"});}
  if(u.pathname==="/api/connect"){
  stage="oauth-config";if(typeof e.POLAR_CLIENT_ID!=="string"||!e.POLAR_CLIENT_ID.trim()||typeof e.POLAR_CLIENT_SECRET!=="string"||!e.POLAR_CLIENT_SECRET.trim())return json({error:"Polar client credentials missing from Worker runtime."},500);
  stage="oauth-state";const state=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
- stage="oauth-url";const params=new URLSearchParams();params.set("client_id",e.POLAR_CLIENT_ID.trim());params.set("response_type","code");params.set("scope","calendar:read sleep:read training_sessions:read");params.set("redirect_uri",e.POLAR_REDIRECT_URI.trim());params.set("state",state);const auth="https://auth.polar.com/oauth/authorize?"+params.toString();
+ stage="oauth-url";const params=new URLSearchParams();params.set("client_id",e.POLAR_CLIENT_ID.trim());params.set("response_type","code");params.set("scope","calendar:read sleep:read training_sessions:read activity:read");params.set("redirect_uri",e.POLAR_REDIRECT_URI.trim());params.set("state",state);const auth="https://auth.polar.com/oauth/authorize?"+params.toString();
  stage="oauth-redirect";
  return new Response(null,{status:302,headers:{...headers,Location:auth,"Set-Cookie":"__Host-polar_state="+state+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600"}});
  }
@@ -168,5 +223,5 @@ export default {async fetch(req,e){let stage="configuration";try{
  if(!validDate(from)||!validDate(to))return json({error:"Invalid dates"},400);
  const a=Date.parse(from),b=Date.parse(to)+day;
  if(b<=a||b-a>14*day)return json({error:"Select a valid range of at most 14 days per request."},400);
- stage="data-token";const token=await access(e);stage="data-fetch";return json(await fetchData(a,b,token));
+ stage="data-token";const token=await access(e);stage="data-fetch";return json(await fetchData(a,b,token,u.searchParams.get("activity")==="true"));
  }catch(err){return json({error:err instanceof Error&&/^(Polar |Connect Polar|Missing Polar)/.test(err.message)?err.message:"Backend error. Verify Worker configuration and token storage.",stage},502);}}};
