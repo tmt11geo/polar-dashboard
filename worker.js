@@ -79,26 +79,46 @@ function activityDay(date,record){
  const status=invalid?"invalid-samples":overlap?"overlapping-samples":!sorted.length?"missing-samples":"recorded";
  return {date,steps:status==="recorded"?sorted.reduce((n,x)=>n+x.steps,0):null,sampleCount:status==="recorded"?sorted.length:null,recordedMinutes:status==="recorded"?sorted.reduce((n,x)=>n+(x.end-x.t),0)/60000:null,deviceCount:deviceKeys.size,status,source:"polar-v4-step-samples"};
 }
+// The live v4 endpoint may omit the outer envelope shown in its examples.
+function activityRecords(response){
+ const candidates=[response?.activities?.activityDays,response?.activityDays,response?.data?.activities?.activityDays,response?.data?.activityDays,response?.activities,response?.data,Array.isArray(response)?response:null];
+ return candidates.find(Array.isArray)??null;
+}
+function activityDate(record){return typeof record==="string"?record:record?.date??record?.activityDate;}
+function activityShape(response){
+ const keys=v=>v&&typeof v==="object"&&!Array.isArray(v)?Object.keys(v).slice(0,20):[];
+ const entries=activityRecords(response);
+ return {responseKeys:keys(response),activityKeys:keys(response?.activities),dataKeys:keys(response?.data),recordCount:entries?.length??null,recordKeys:keys(entries?.[0]),recordType:typeof entries?.[0]};
+}
 async function fetchActivity(a,b,token,out){
  const listing=await get("/activity/list",iso(a),iso(b),[],token);
- const entries=listing.activities?.activityDays??[];
- if(!Array.isArray(entries))throw Error("Unexpected activity days");
- const dates=[...new Set(entries.map(v=>v.date))].filter(d=>validDate(d)&&Date.parse(d)>=a&&Date.parse(d)<b).sort();
+ const entries=activityRecords(listing);
+ const dates=[...new Set((entries??[]).map(activityDate))].filter(d=>validDate(d)&&Date.parse(d)>=a&&Date.parse(d)<b).sort();
+ out.activityDiagnostics={listing:activityShape(listing),listedDates:dates.length,detailShapes:[]};
+ // Some listing responses have no usable dates; request each day directly.
+ // This still uses at most one listing request plus one request per day.
+ if(!dates.length)for(let t=a;t<b;t+=day)dates.push(iso(t));
  for(const d of dates){
   try{
    const detail=await get("/activity/list",d,iso(Date.parse(d)+day),["samples"],token);
-   const records=detail.activities?.activityDays??[];
-   if(!Array.isArray(records))throw Error("Unexpected activity days");
-   const dayRecords=records.filter(v=>v.date===d);
-   // Collect separate records from the same date, without exposing device IDs.
-   out.activity.push(activityDay(d,{activitiesPerDevice:dayRecords.flatMap(v=>v.activitiesPerDevice??[])}));
+   const shape=activityShape(detail);
+   if(out.activityDiagnostics.detailShapes.length<3&&!out.activityDiagnostics.detailShapes.some(x=>JSON.stringify(x)===JSON.stringify(shape)))out.activityDiagnostics.detailShapes.push(shape);
+   const records=activityRecords(detail);
+   if(!records&&Object.keys(detail??{}).length)throw Error("Unexpected activity days");
+   const dayRecords=(records??[]).filter(v=>activityDate(v)===d);
+   if(!dayRecords.length)continue;
+   const devices=dayRecords.flatMap(v=>v.activitiesPerDevice??[]);
+   if(!out.activityDiagnostics.sampleShape&&devices.length){
+    const sample=devices[0]?.activitySamples?.[0],step=sample?.stepSamples;
+    out.activityDiagnostics.sampleShape={deviceKeys:Object.keys(devices[0]),sampleKeys:Object.keys(sample??{}),stepKeys:Object.keys(step??{}),stepValueType:typeof step?.steps?.[0],intervalType:typeof step?.interval,stepCount:Array.isArray(step?.steps)?step.steps.length:null};
+   }
+   out.activity.push(activityDay(d,{activitiesPerDevice:devices}));
   }catch(err){
    out.activity.push({date:d,steps:null,sampleCount:null,recordedMinutes:null,deviceCount:null,status:"fetch-error",source:"polar-v4-step-samples"});
    out.errors.activity=err instanceof Error&&err.message.startsWith("Polar ")?err.message:"Unexpected activity response format";
   }
  }
 }
-
 async function fetchData(a,b,token,includeActivity=false){
  const out={weight:[],exercise:[],sleep:[],errors:{}};
  if(includeActivity)out.activity=[];
@@ -204,7 +224,7 @@ export default {async fetch(req,e){let stage="configuration";try{
  stage="identity";if(!await identity(req,e))return json({error:"Access denied. Check Access audience and email."},403);
  if(u.pathname==="/api/ask"){stage="ai";return await handleAsk(req,e,redirect.origin);}
  if(req.method!=="GET")return json({error:"Method not allowed"},405);
- if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-20-activity1"});}
+ if(u.pathname==="/api/status"){stage="token-status";return json({connected:!!await load(e),version:"2026-12-20-activity2"});}
  if(u.pathname==="/api/connect"){
  stage="oauth-config";if(typeof e.POLAR_CLIENT_ID!=="string"||!e.POLAR_CLIENT_ID.trim()||typeof e.POLAR_CLIENT_SECRET!=="string"||!e.POLAR_CLIENT_SECRET.trim())return json({error:"Polar client credentials missing from Worker runtime."},500);
  stage="oauth-state";const state=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
