@@ -26,11 +26,11 @@ let calls=[];
 globalThis.fetch=async u=>{
  const url=new URL(u);calls.push(url);
  assert.equal(url.pathname,"/v4/data/activity/list");
- if(!url.searchParams.has("features"))return Response.json({activities:{activityDays:[{date:"2026-12-01"},{date:"2026-12-02"},{date:"2026-12-01"}]}});
+ if(!url.searchParams.has("features"))return Response.json({activityDays:[{date:"2026-12-01"},{date:"2026-12-02"},{date:"2026-12-01"}]});
  assert.equal(url.searchParams.get("features"),"samples");
  if(url.searchParams.get("from")==="2026-12-02")return new Response(null,{status:403});
  assert.equal(url.searchParams.get("to"),"2026-12-02");
- return Response.json({activities:{activityDays:[{date:"2026-12-01",activitiesPerDevice:[device("a","12:00:00",[3,5])]}]}});
+ return Response.json({activityDays:[{date:"2026-12-01",activitiesPerDevice:[device("a","12:00:00",[3,5])]}]});
 };
 try{
  const out={activity:[],errors:{}};
@@ -42,3 +42,7 @@ try{
  assert.match(out.errors.activity,/403/);
 }finally{globalThis.fetch=savedFetch}
 console.log("Activity aggregation, summary and mocked AccessLink checks passed");
+let directCalls=[];
+globalThis.fetch=async u=>{const url=new URL(u);directCalls.push(url);return Response.json(url.searchParams.has("features")?{activityDays:[{date:url.searchParams.get("from"),activitiesPerDevice:[device("a","12:00:00",[1,2])]}]}:{activities:{activityDays:[]}});};
+try{const out={activity:[],errors:{}};await fetchActivity(Date.parse("2026-12-01"),Date.parse("2026-12-03"),"mock-token",out);assert.equal(directCalls.length,3);assert.equal(out.activity.length,2);assert.equal(out.activity[1].steps,3);}finally{globalThis.fetch=savedFetch;}
+console.log("Direct day lookup fallback passed");
