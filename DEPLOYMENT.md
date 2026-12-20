@@ -27,3 +27,17 @@ The frontend splits long ranges into 14-day batches to bound Worker subrequests.
 
 API reference: https://www.polar.com/polar-api-v4/
 Live OAuth and data retrieval have not been tested until deployment and user authorisation.
+
+## Daily step activity (v4)
+
+The MCP tools include daily recorded step totals and coverage metadata. For a dashboard/API request, opt in with `/api/data?from=2026-12-01&to=2026-12-07&activity=true`. The current frontend does not request or plot this extra data by default. Existing requests keep their previous behavior.
+
+1. Verify the AccessLink client is permitted to use `activity:read` in the Polar developer console (https://admin.polaraccesslink.com/).
+2. Deploy the updated Worker while retaining all existing secrets, bindings, Access audiences and email restrictions. Confirm `/api/status` reports `2026-12-20-activity1`.
+3. Click Connect Polar again (`/api/connect`) and authorize the additional read scope. An old OAuth token is not automatically granted this permission. Do not remove the existing scopes.
+4. Open the authenticated API URL above and verify that `activity` contains dates with `steps`, `recordedMinutes`, `sampleCount`, `deviceCount`, `status`, and `source`. Compare several days (including a training day and a non-training day) with Polar Flow. Check `errors.activity` if access fails; the other data categories should still be returned.
+5. Test the existing MCP `get_health_data` and `get_health_summary` tools on the same short range. Refresh/reconnect the ChatGPT app if its tool descriptions are cached. No new MCP tool or input argument is required.
+
+The v4 API returns timestamped per-device step buckets; the Worker adds nonoverlapping samples. Identical duplicate buckets from the same device are deduplicated; conflicting or overlapping samples are marked unavailable rather than summing multiple devices. Missing samples/days are not zero, and valid samples can represent partial days. Polar steps include training and other activity. The daily activity goal percentage, calories, and steps excluding training are not calculated. Data is still not persisted beyond the access token.
+
+Run the local parser and mocked API checks with `node tests/activity.test.mjs`. Real OAuth and comparison against Polar Flow remain necessary after deployment.
